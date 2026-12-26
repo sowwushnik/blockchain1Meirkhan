@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 chain.json
+
+wallet*.json
+wallets/
+chain_pos.json
