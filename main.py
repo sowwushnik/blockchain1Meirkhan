@@ -1,164 +1,359 @@
+import argparse
+import os
+from blockchain.wallet import Wallet, short_address
 from blockchain.block import (
-    DEFAULT_CHAIN_FILE,
-    add_pending_record,
+    Block,
     load_chain_data,
+    save_chain_data,
+    DEFAULT_CHAIN_FILE,
 )
-from blockchain.merkle import get_merkle_proof, verify_merkle_proof
-from blockchain.miner import mine_block
+from blockchain.transaction import (
+    Transaction,
+    make_faucet_tx,
+    validate_transaction,
+    apply_transaction_to_utxo,
+)
+from blockchain.pos import (
+    build_utxo_set,
+    get_stakes_from_utxo,
+    select_validator,
+    create_block,
+)
 from blockchain.verifier import verify_blockchain
 
 
-def show_menu(miner_name: str, filepath: str, blocks_count: int) -> None:
-    print("\n=== My Blockchain ===")
-    print(f"Miner: {miner_name}")
-    print(f"file: {filepath}")
-    print(f"blocks: {blocks_count}")
-    print("author: Meirkhan")
-    print("interface: handmade")
-    print("-" * 25)
-    print("1. Add a record")
-    print("2. Show waiting records")
-    print("3. Mine")
-    print("4. Verify")
-    print("5. Show blocks and block details")
-    print("6. Check a record with a Merkle proof")
-    print("0. Exit")
+def print_footer():
+    print("\nView: virtual assistant")
 
 
-def handle_add_record(filepath: str) -> None:
-    record = input("Enter record (e.g. Alice -> Bob: 30): ").strip()
-    if not record:
-        print("Record cannot be empty.")
+def ensure_chain_exists(wallet, chain_file):
+    """Если файла цепи ещё нет — создаём genesis-блок со стартовым валидатором (50 locked)."""
+    if os.path.exists(chain_file):
         return
-    add_pending_record(record, filepath)
-    print(f"Record added to waiting pool: {record}")
 
-
-def handle_show_waiting(filepath: str) -> None:
-    data = load_chain_data(filepath)
-    pending = data.get("pending_records", [])
-    if not pending:
-        print("No waiting records.")
-        return
-    print(f"\nWaiting records ({len(pending)}):")
-    for idx, rec in enumerate(pending, start=1):
-        print(f"  {idx}. {rec}")
-
-
-def handle_mine(miner_name: str, filepath: str) -> None:
-    print(f"\nMining new block as {miner_name}...")
-    new_block = mine_block(miner_name, filepath)
-    print("Block mined successfully!")
-    print(f"  Block number: {new_block.index}")
-    print(f"  Records count: {len(new_block.records)}")
-    print(f"  Merkle root: {new_block.merkle_root}")
-    print(f"  Nonce found: {new_block.nonce}")
-    print(f"  Block hash: {new_block.block_hash}")
-
-
-def handle_verify(filepath: str) -> None:
-    is_valid, message = verify_blockchain(filepath)
-    if is_valid:
-        print(f"\n[OK] {message}")
+    print(f"Chain file '{chain_file}' not found. Initializing genesis block...")
+    accounts = wallet.list_accounts()
+    if not accounts:
+        name = input("Enter starting validator account name (e.g. Victor): ").strip() or "Victor"
+        print(f"Generating RSA keys for '{name}'...")
+        acc = wallet.create_account(name, bits=512)
     else:
-        print(f"\n[ERROR] {message}")
+        acc = accounts[0]
+        name = acc["name"]
+
+    load_chain_data(chain_file, genesis_validator_address=acc["address"])
+    print(f"Genesis block created! Starting validator: {name} ({short_address(acc['address'])}) with 50 locked coins.")
 
 
-def handle_show_blocks(filepath: str) -> None:
-    data = load_chain_data(filepath)
-    blocks = data.get("blocks", [])
-    print(f"\nTotal blocks: {len(blocks)}")
-    for b in blocks:
-        print("=" * 50)
-        print(f"Block #{b['index']}")
-        print(f"  Timestamp:     {b['timestamp']}")
-        print(f"  Miner:         {b['miner']}")
-        print(f"  Nonce:         {b['nonce']}")
-        print(f"  Previous Hash: {b['previous_hash']}")
-        print(f"  Merkle Root:   {b['merkle_root']}")
-        print(f"  Block Hash:    {b['block_hash']}")
-        print(f"  Records ({len(b['records'])}):")
-        for idx, rec in enumerate(b["records"]):
-            print(f"    [{idx}] {rec}")
+def get_current_utxo_and_pending(chain_file):
+    data = load_chain_data(chain_file)
+    blocks = [Block.from_dict(b) for b in data["blocks"]]
+    utxo_set = build_utxo_set(blocks)
+    pending_txs = [Transaction.from_dict(t) for t in data.get("pending_transactions", [])]
+    return data, blocks, utxo_set, pending_txs
 
 
-def handle_merkle_proof(filepath: str) -> None:
-    data = load_chain_data(filepath)
-    blocks = data.get("blocks", [])
+def select_utxos_for_amount(address, amount, utxo_set, locked=False, pending_txs=None):
+    """Подбирает нужные UTXO для заданной суммы (учитывая уже занятые в pending)."""
+    pending_spent = set()
+    if pending_txs:
+        for p_tx in pending_txs:
+            for inp in p_tx.inputs:
+                pending_spent.add((inp["tx_id"], inp["output_index"]))
+
+    selected = []
+    total = 0
+    for (tx_id, idx), utxo in utxo_set.items():
+        if utxo["address"] != address:
+            continue
+        if bool(utxo.get("locked", False)) != locked:
+            continue
+        if (tx_id, idx) in pending_spent:
+            continue
+        selected.append({"tx_id": tx_id, "output_index": idx, "signature": None})
+        total += utxo["amount"]
+        if total >= amount:
+            break
+
+    return selected, total
+
+
+def action_create_account(wallet, chain_file):
+    name = input("New account name: ").strip()
+    if not name:
+        print("Account name cannot be empty.")
+        return
 
     try:
-        block_num = int(input(f"Enter block number (0 - {len(blocks) - 1}): ").strip())
+        print(f"Generating RSA keys for '{name}'...")
+        acc = wallet.create_account(name, bits=512)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+
+    data = load_chain_data(chain_file)
+    faucet_tx = make_faucet_tx(acc["address"], amount=100)
+    data["pending_transactions"].append(faucet_tx.to_dict())
+    save_chain_data(data, chain_file)
+
+    print(f"Created account: {name} ({short_address(acc['address'])})")
+    print("Faucet transaction (100 coins) added to pending list. Create a block to confirm it.")
+
+
+def action_show_accounts(wallet, chain_file):
+    _, blocks, utxo_set, _ = get_current_utxo_and_pending(chain_file)
+    accounts = wallet.list_accounts()
+    if not accounts:
+        print("No accounts in this wallet yet.")
+        return
+
+    print("\n--- Wallet Accounts ---")
+    for acc in accounts:
+        print(" ", wallet.display_account_summary(acc["name"], utxo_set))
+
+    stakes = get_stakes_from_utxo(utxo_set)
+    last_block = blocks[-1]
+    if stakes:
+        next_val = select_validator(last_block.block_hash, last_block.index + 1, stakes)
+        name = wallet.find_name_by_address(next_val)
+        label = f"{name} ({short_address(next_val)})" if name else short_address(next_val)
+        print(f"\nNext block (#{last_block.index + 1}) validator: {label}")
+
+
+def action_send_coins(wallet, chain_file):
+    sender_name = input("From account name: ").strip()
+    try:
+        sender_addr = wallet.get_address(sender_name)
+        sender_priv = wallet.get_private_key(sender_name)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+
+    recipient_input = input("To account name (or full address 'e:n'): ").strip()
+    try:
+        recipient_addr = wallet.get_address(recipient_input)
     except ValueError:
+        if ":" in recipient_input:
+            recipient_addr = recipient_input
+        else:
+            print(f"Account '{recipient_input}' not found in wallet. Enter full address 'e:n' for external account.")
+            return
+
+    try:
+        amount = int(input("Amount (whole positive number): ").strip())
+    except ValueError:
+        print("Error: amount must be a whole number.")
+        return
+
+    if amount <= 0:
+        print("Error: amount must be positive.")
+        return
+
+    note = input("Note (optional): ").strip()
+
+    data, _, utxo_set, pending_txs = get_current_utxo_and_pending(chain_file)
+    inputs, total = select_utxos_for_amount(sender_addr, amount, utxo_set, locked=False, pending_txs=pending_txs)
+
+    if total < amount:
+        print(f"Error: insufficient available funds (available for new tx: {total}, needed: {amount}).")
+        return
+
+    outputs = [{"address": recipient_addr, "amount": amount, "locked": False}]
+    change = total - amount
+    if change > 0:
+        outputs.append({"address": sender_addr, "amount": change, "locked": False})
+
+    tx = Transaction(tx_type="transfer", inputs=inputs, outputs=outputs, note=note)
+    tx.sign_inputs(sender_priv)
+
+    ok, reason = validate_transaction(tx, utxo_set, pending_txs=pending_txs, expected_sender=sender_addr)
+    if not ok:
+        print(f"Transaction rejected: {reason}")
+        return
+
+    data["pending_transactions"].append(tx.to_dict())
+    save_chain_data(data, chain_file)
+    print(f"Transfer added to pending list! TX ID: {tx.id}")
+
+
+def action_stake_or_unstake(wallet, chain_file, tx_type="stake"):
+    name = input("Account name: ").strip()
+    try:
+        addr = wallet.get_address(name)
+        priv = wallet.get_private_key(name)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+
+    try:
+        amount = int(input(f"Amount to {tx_type}: ").strip())
+    except ValueError:
+        print("Error: amount must be a whole number.")
+        return
+
+    if amount <= 0:
+        print("Error: amount must be positive.")
+        return
+
+    data, _, utxo_set, pending_txs = get_current_utxo_and_pending(chain_file)
+    from_locked = tx_type == "unstake"
+    to_locked = tx_type == "stake"
+
+    inputs, total = select_utxos_for_amount(addr, amount, utxo_set, locked=from_locked, pending_txs=pending_txs)
+    if total < amount:
+        kind = "locked" if from_locked else "available"
+        print(f"Error: insufficient {kind} funds (found: {total}, needed: {amount}).")
+        return
+
+    outputs = [{"address": addr, "amount": amount, "locked": to_locked}]
+    change = total - amount
+    if change > 0:
+        outputs.append({"address": addr, "amount": change, "locked": from_locked})
+
+    tx = Transaction(tx_type=tx_type, inputs=inputs, outputs=outputs, note=f"{tx_type} {amount} coins")
+    tx.sign_inputs(priv)
+
+    ok, reason = validate_transaction(tx, utxo_set, pending_txs=pending_txs, expected_sender=addr)
+    if not ok:
+        print(f"{tx_type.capitalize()} rejected: {reason}")
+        return
+
+    data["pending_transactions"].append(tx.to_dict())
+    save_chain_data(data, chain_file)
+    print(f"{tx_type.capitalize()} transaction added to pending list! TX ID: {tx.id}")
+
+
+def action_create_block(wallet, chain_file):
+    block, _, msg = create_block(wallet, filepath=chain_file)
+    print(msg)
+    if block is not None:
+        print(f"Block hash: {block.block_hash}")
+        print(f"Transactions in block: {len(block.transactions)}")
+
+
+def action_verify(chain_file):
+    ok, msg = verify_blockchain(filepath=chain_file)
+    print(msg)
+
+
+def action_block_explorer(wallet, chain_file):
+    _, blocks, _, pending = get_current_utxo_and_pending(chain_file)
+    print(f"\n--- Block Explorer ({len(blocks)} blocks, {len(pending)} pending txs) ---")
+    for b in blocks:
+        val_name = wallet.find_name_by_address(b.validator)
+        val_label = f"{val_name} ({short_address(b.validator)})" if val_name else short_address(b.validator)
+        print(
+            f"Block #{b.index} | Hash: {b.block_hash[:12]}... | "
+            f"Prev: {b.previous_hash[:12]}... | Validator: {val_label} | Txs: {len(b.transactions)}"
+        )
+
+    choice = input("\nEnter block number to view details (or Enter to return): ").strip()
+    if not choice:
+        return
+    try:
+        idx = int(choice)
+        b = blocks[idx]
+    except (ValueError, IndexError):
         print("Invalid block number.")
         return
 
-    if block_num < 0 or block_num >= len(blocks):
-        print("Block not found.")
+    print(f"\n=== Block #{b.index} Details ===")
+    print(f"Timestamp:   {b.timestamp}")
+    print(f"Prev Hash:   {b.previous_hash}")
+    print(f"Merkle Root: {b.merkle_root}")
+    print(f"Validator:   {short_address(b.validator)}")
+    print(f"Signature:   {str(b.signature)[:20]}..." if b.signature is not None else "Signature:   None (genesis)")
+    print(f"Block Hash:  {b.block_hash}")
+    print("Transactions:")
+    for tx in b.transactions:
+        print(f"  - [{tx.type}] ID: {tx.id} | Note: {tx.note}")
+        for out in tx.outputs:
+            lock_str = "LOCKED" if out.get("locked") else "avail"
+            print(f"      -> {short_address(out['address'])}: {out['amount']} ({lock_str})")
+
+
+def action_search_tx(chain_file):
+    tx_id = input("Enter transaction ID (or prefix): ").strip()
+    if not tx_id:
         return
 
-    block = blocks[block_num]
-    records = block["records"]
-    print(f"\nRecords in Block #{block_num}:")
-    for idx, rec in enumerate(records):
-        print(f"  [{idx}] {rec}")
+    _, blocks, _, pending = get_current_utxo_and_pending(chain_file)
+    for b in blocks:
+        for tx in b.transactions:
+            if tx.id.startswith(tx_id):
+                print(f"\nFound in Block #{b.index}!")
+                print(f"  ID:        {tx.id}")
+                print(f"  Type:      {tx.type}")
+                print(f"  Timestamp: {tx.timestamp}")
+                print(f"  Note:      {tx.note}")
+                print(f"  Inputs:    {len(tx.inputs)}")
+                print("  Outputs:")
+                for out in tx.outputs:
+                    lock_str = "LOCKED" if out.get("locked") else "avail"
+                    print(f"    -> {short_address(out['address'])}: {out['amount']} ({lock_str})")
+                return
 
-    try:
-        rec_idx = int(input("Enter record index to verify: ").strip())
-    except ValueError:
-        print("Invalid record index.")
-        return
+    for tx in pending:
+        if tx.id.startswith(tx_id):
+            print(f"\nFound in pending list (not yet in a block)!")
+            print(f"  ID:   {tx.id}")
+            print(f"  Type: {tx.type}")
+            print(f"  Note: {tx.note}")
+            return
 
-    if rec_idx < 0 or rec_idx >= len(records):
-        print("Record index out of range.")
-        return
-
-    selected_record = records[rec_idx]
-    proof = get_merkle_proof(records, rec_idx)
-    is_valid = verify_merkle_proof(selected_record, proof, block["merkle_root"])
-
-    print(f"\nMerkle proof for: '{selected_record}'")
-    if not proof:
-        print("  (Single record block — record hash equals Merkle root)")
-    else:
-        for step, (sibling_hash, direction) in enumerate(proof, start=1):
-            print(f"  Step {step}: ({direction}) {sibling_hash}")
-
-    print(f"Verification result: {'VALID' if is_valid else 'INVALID'}")
+    print("Transaction not found.")
 
 
-def main() -> None:
-    miner_name = input("Enter miner name (e.g. Miner1): ").strip()
-    if not miner_name:
-        miner_name = "Miner1"
+def main():
+    parser = argparse.ArgumentParser(description="Proof of Stake Blockchain Console Client")
+    parser.add_argument("--wallet", default="wallet.json", help="Path to wallet JSON file")
+    parser.add_argument("--chain", default=DEFAULT_CHAIN_FILE, help="Path to shared blockchain JSON file")
+    args = parser.parse_args()
 
-    filepath = DEFAULT_CHAIN_FILE
-
-    load_chain_data(filepath)
+    wallet = Wallet(wallet_file=args.wallet)
+    ensure_chain_exists(wallet, args.chain)
 
     while True:
-        data = load_chain_data(filepath)
-        blocks_count = len(data.get("blocks", []))
+        _, blocks, _, pending = get_current_utxo_and_pending(args.chain)
+        print("\n=== PoS Blockchain Client ===")
+        print(f"Wallet: {args.wallet} | Chain: {args.chain} | Blocks: {len(blocks)} | Pending: {len(pending)}")
+        print("1. Create account (+100 faucet)")
+        print("2. Show accounts & balances")
+        print("3. Send coins (transfer)")
+        print("4. Stake coins")
+        print("5. Unstake coins")
+        print("6. Create block (PoS)")
+        print("7. Verify blockchain")
+        print("8. Block explorer")
+        print("9. Search transaction by ID")
+        print("0. Exit")
+        print_footer()
 
-        show_menu(miner_name, filepath, blocks_count)
-        choice = input("\nSelect action: ").strip()
-
+        choice = input("\nSelect option: ").strip()
         if choice == "1":
-            handle_add_record(filepath)
+            action_create_account(wallet, args.chain)
         elif choice == "2":
-            handle_show_waiting(filepath)
+            action_show_accounts(wallet, args.chain)
         elif choice == "3":
-            handle_mine(miner_name, filepath)
+            action_send_coins(wallet, args.chain)
         elif choice == "4":
-            handle_verify(filepath)
+            action_stake_or_unstake(wallet, args.chain, tx_type="stake")
         elif choice == "5":
-            handle_show_blocks(filepath)
+            action_stake_or_unstake(wallet, args.chain, tx_type="unstake")
         elif choice == "6":
-            handle_merkle_proof(filepath)
+            action_create_block(wallet, args.chain)
+        elif choice == "7":
+            action_verify(args.chain)
+        elif choice == "8":
+            action_block_explorer(wallet, args.chain)
+        elif choice == "9":
+            action_search_tx(args.chain)
         elif choice == "0":
-            print("Exiting...")
+            print("Goodbye!")
+            print_footer()
             break
         else:
-            print("Unknown option. Please try again.")
+            print("Invalid option. Try again.")
 
 
 if __name__ == "__main__":
