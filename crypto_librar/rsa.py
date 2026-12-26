@@ -15,11 +15,18 @@ def gcd(a, b):
         a, b = b, a%b
     return a
 
-def extended_gcd(e, phi):
-    g, x, _ = extended_gcd(e, phi)
-    if g != 1:
-        raise ValueError("Modular inverse does not exist")
-    return x % phi
+def extended_gcd(a, b):
+    old_r, r = a, b
+    old_x, x = 1, 0
+    old_y, y = 0, 1
+
+    while r != 0:
+        q = old_r // r
+        old_r, r = r, old_r - q * r
+        old_x, x = x, old_x - q * x
+        old_y, y = y, old_y - q * y
+
+    return old_r, old_x, old_y
 
 def is_prime(n, rounds = 20):
     if n < 2:
