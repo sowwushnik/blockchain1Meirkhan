@@ -68,7 +68,7 @@ class TestTransactions(unittest.TestCase):
 
     def test_reject_wrong_signature(self):
         tx = self._make_alice_to_bob(30, 70)
-        tx.outputs[0]["amount"] = 90  # подделка суммы после подписи
+        tx.outputs[0]["amount"] = 90 
         ok, reason = validate_transaction(tx, self.utxo_set)
         self.assertFalse(ok)
         self.assertIn("Invalid signature", reason)
@@ -85,7 +85,7 @@ class TestTransactions(unittest.TestCase):
         self.assertIn("positive whole number", reason)
 
     def test_reject_mismatched_sums(self):
-        tx = self._make_alice_to_bob(40, 70)  # 40 + 70 = 110 != 100
+        tx = self._make_alice_to_bob(40, 70)
         ok, reason = validate_transaction(tx, self.utxo_set)
         self.assertFalse(ok)
         self.assertIn("does not equal", reason)

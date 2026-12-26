@@ -20,7 +20,6 @@ def verify_blockchain(filepath: str = DEFAULT_CHAIN_FILE) -> tuple[bool, str]:
             if block.previous_hash != prev_block.block_hash:
                 return False, f"Block {block.index}: wrong previous block hash"
 
-        # 2. Пересчёт и проверка Merkle root
         expected_merkle = get_merkle_root(block.records)
         if block.merkle_root != expected_merkle:
             return False, f"Block {block.index}: wrong Merkle root"
